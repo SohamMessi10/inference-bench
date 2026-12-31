@@ -57,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--fail-rate", type=float, default=0.0,
                        help="make this fraction of model calls fail on purpose, 0 to 1 (default 0)")
     serve.add_argument("--fail-seed", type=int, default=0, help="which calls fail, with --fail-rate (default 0)")
+    serve.add_argument("--pause-ms", type=float, default=0.0,
+                       help="stop the model for this long at regular intervals, on purpose (default: never)")
+    serve.add_argument("--pause-every", type=float, default=5.0, help="seconds between pauses, with --pause-ms (default 5)")
     serve.add_argument("--fixed-ms", type=float, default=5.0, help="synthetic model: cost per call")
     serve.add_argument("--per-item-ms", type=float, default=0.5, help="synthetic model: cost per input")
 
@@ -298,6 +301,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.fail_rate:
             from inferbench.models import FlakyModel
             model = FlakyModel(model, args.fail_rate, args.fail_seed)
+        if args.pause_ms:
+            from inferbench.models import PausingModel
+            model = PausingModel(model, args.pause_ms, args.pause_every)
     except ModelError as exc:
         print(f"ibench: {exc}", file=sys.stderr)
         return EXIT_MODEL
@@ -324,7 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     mode = f"batching up to {batching.max_images} images or {batching.max_wait_ms:g} ms" if batching else "no batching"
     limits = [f"at most {args.max_waiting} waiting" if args.max_waiting is not None else "",
               f"a {args.deadline_ms:g} ms deadline" if args.deadline_ms is not None else "",
-              f"{args.fail_rate:.0%} of calls failing on purpose" if args.fail_rate else ""]
+              f"{args.fail_rate:.0%} of calls failing on purpose" if args.fail_rate else "",
+              f"stopping for {args.pause_ms:g} ms every {args.pause_every:g} s on purpose" if args.pause_ms else ""]
     extra = "".join(f", {x}" for x in limits if x)
     print(f"serving {model.info.name} ({model.info.kind}) on http://{args.host}:{args.port} with "
           f"{args.threads} model threads, {mode}{extra}; Ctrl+C to stop", flush=True)
