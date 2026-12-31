@@ -161,6 +161,13 @@ class OverloadConfig:
     backoff_ms: float = 20.0      # a refused client waits this long before sending again, in every mode
     fixed_ms: float = 20.0
     per_item_ms: float = 0.0
+    rate: float | None = None     # open loop instead: this many requests per second, and nobody backs off
+
+    def load(self, url: str) -> LoadConfig:
+        common = {"url": url, "duration": self.duration, "warmup": self.warmup, "timeout": self.client_timeout}
+        if self.rate is not None:
+            return LoadConfig(rate=self.rate, **common)
+        return LoadConfig(concurrency=self.concurrency, backoff_ms=self.backoff_ms, **common)
 
     def modes(self) -> list[tuple[str, list[str]]]:
         queue = ["--max-waiting", str(self.max_waiting)]
@@ -189,9 +196,7 @@ def run_overload(config: OverloadConfig, models_dir: Path, out_dir: Path | None 
         progress(f"{label} ...")
         with ServerProcess(*config.server_args(extra), models_dir=models_dir) as server:
             before = _server_stats(server.url)
-            run = asyncio.run(run_load(LoadConfig(url=server.url, concurrency=config.concurrency,
-                                                  duration=config.duration, warmup=config.warmup,
-                                                  timeout=config.client_timeout, backoff_ms=config.backoff_ms)))
+            run = asyncio.run(run_load(config.load(server.url)))
             # Let answers to clients that already gave up finish, so the server's count is complete.
             time.sleep(0.5)
             after = _server_stats(server.url)
@@ -231,12 +236,18 @@ def render_overload(config: OverloadConfig, rows: list[dict]) -> str:
     def errors(r):
         return ", ".join(f"{k}: {v}" for k, v in sorted(r["errors"].items())) or "none"
 
+    if config.rate is None:
+        load = f"{config.concurrency} workers, closed loop"
+        refused = f"A refused client waits {config.backoff_ms:g} ms before sending again, in every mode."
+    else:
+        load = f"{config.rate:g} requests/s at random moments, open loop"
+        refused = "Nobody sends again: each request is a different user."
     out = [
         f"# Overload experiment: {config.model}",
         "",
-        f"{config.concurrency} workers, closed loop, clients give up after {config.client_timeout * 1000:g} ms; "
+        f"{load}, clients give up after {config.client_timeout * 1000:g} ms; "
         f"{config.threads} model threads; {config.warmup:g} s warmup and {config.duration:g} s measured per mode. "
-        f"A refused client waits {config.backoff_ms:g} ms before sending again, in every mode. 'late' answers "
+        f"{refused} 'late' answers "
         "came after the client's limit. Client lag is how late the load generator's own event loop ran (p99); "
         "if it is large, the client, not the server, was the bottleneck.",
         "",

@@ -121,7 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     exp.add_argument("--deadline-ms", type=float, default=None, help="overload: the server's deadline (60)")
     exp.add_argument("--backoff-ms", type=float, default=None,
                      help="overload: how long a refused client waits before sending again (20)")
-    exp.add_argument("--rate", type=float, default=None, help="pauses: the open loop's requests per second (100)")
+    exp.add_argument("--rate", type=float, default=None, help="pauses: the open loop's requests per second (100); overload: use an open loop "
+                          "at this rate instead of workers")
     exp.add_argument("--pause-ms", type=float, default=None, help="pauses: how long each lasts (500)")
     exp.add_argument("--pause-every", type=float, default=None, help="pauses: seconds from one to the next (5)")
     exp.add_argument("-o", "--output", type=Path, help="folder for the results (default: results/<name>-...)")
@@ -172,11 +173,14 @@ def overload_command(args, parser) -> int:
     from inferbench.procs import ServerStartError
 
     _one_worker_count(args, parser)
-    config = _with_defaults(OverloadConfig, args, model="model", concurrency="concurrency", duration="duration",
+    if args.rate is not None and (args.concurrency is not None or args.backoff_ms is not None):
+        parser.error("--rate replaces --concurrency and --backoff-ms: an open loop has no workers to count or hold back")
+    config = _with_defaults(OverloadConfig, args, rate="rate", model="model", concurrency="concurrency", duration="duration",
                             warmup="warmup", threads="threads", client_timeout="client_timeout",
                             max_waiting="max_waiting", deadline_ms="deadline_ms", backoff_ms="backoff_ms",
                             fixed_ms="fixed_ms", per_item_ms="per_item_ms")
-    print(f"4 servers, {config.concurrency} workers each, {config.warmup:g} + {config.duration:g} s per server",
+    how = f"{config.concurrency} workers" if config.rate is None else f"{config.rate:g} requests/s"
+    print(f"4 servers, {how} each, {config.warmup:g} + {config.duration:g} s per server",
           flush=True)
     try:
         out_dir, rows = run_overload(config, args.models_dir, args.output,

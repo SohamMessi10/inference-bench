@@ -5,7 +5,7 @@ import pytest
 
 from inferbench.cli import EXIT_MODEL, EXIT_OK, EXIT_USAGE, main
 from inferbench.experiment import (
-    ExperimentConfig, PausesConfig, comparison_rows, conclusion, pauses_conclusion, run_experiment, run_pauses,
+    ExperimentConfig, OverloadConfig, PausesConfig, comparison_rows, conclusion, pauses_conclusion, run_experiment, run_pauses,
 )
 from inferbench.procs import ServerStartError
 
@@ -184,3 +184,28 @@ def test_pauses_conclusion_is_computed_from_the_rows():
     assert "stopped 10% of the time" in lines[0]
     assert lines[1] == "closed loop: 5 of 1000 requests (0.50%) were slow; p99 7.0 ms."
     assert "10 of 100 requests (10.00%) were slow; too few requests for a p99" in lines[2]
+
+
+# --- overload in an open loop ---------------------------------------------------------------
+
+
+def test_overload_can_use_workers_or_a_rate():
+    closed = OverloadConfig().load("http://127.0.0.1:8000")
+    assert (closed.concurrency, closed.rate, closed.backoff_ms) == (16, None, 20.0)
+    opened = OverloadConfig(rate=150).load("http://127.0.0.1:8000")
+    assert (opened.rate, opened.backoff_ms, opened.timeout) == (150, 0.0, 0.1)
+    opened.check()  # an open loop refuses a backoff, so none may be passed on
+
+
+def test_an_open_loop_overload_run_says_so(capsys, tmp_path):
+    assert main(["experiment", "overload", "--rate", "150", "--duration", "1", "--warmup", "0.5",
+                 "-o", str(tmp_path)]) == EXIT_OK
+    assert "150 requests/s each" in capsys.readouterr().out
+    report = (tmp_path / "report.md").read_text()
+    assert "150 requests/s at random moments, open loop" in report and "workers" not in report
+
+
+def test_a_rate_and_workers_together_are_a_usage_error():
+    with pytest.raises(SystemExit) as caught:
+        main(["experiment", "overload", "--rate", "150", "--concurrency", "16"])
+    assert caught.value.code == EXIT_USAGE
