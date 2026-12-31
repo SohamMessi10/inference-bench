@@ -45,6 +45,7 @@ class RunMetrics:
     accuracy: float | None
     machine: dict
     client_lag_p99: float | None = None  # how late the load generator's own event loop ran (ms)
+    rate: float | None = None  # requests due per second in an open loop; None for a closed one
 
     @property
     def error_rate(self) -> float:
@@ -89,5 +90,6 @@ def run_metrics(run: Run, name: str = "") -> RunMetrics:
         accuracy=(sum(r.correct for r in answered) / sum(r.images for r in answered)) if answered else None,
         machine=run.machine,
         client_lag_p99=run.loop_lag.get("p99_ms") if run.loop_lag else None,
+        rate=run.config.rate,
     )
 
