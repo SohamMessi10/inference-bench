@@ -2,11 +2,16 @@
 
     run = asyncio.run(run_load(LoadConfig(url="http://127.0.0.1:8000", concurrency=8, duration=10)))
 
-How it sends: **closed loop**. Each of `concurrency` workers sends a request, waits for the
-answer, and sends the next. It is simple and it never overloads the client, but it has a known
-blind spot: when the server slows down, the workers slow down too, so fewer requests are sent
-exactly when the server is struggling, and latency under overload is understated (this is
-called coordinated omission). Every results file says it was measured this way.
+How it sends, one of two ways, which every results file names:
+
+  closed loop  (the default) Each of `concurrency` workers sends a request, waits for the answer,
+               and sends the next. It is simple and never overloads the client, but it has a blind
+               spot: when the server slows down, the workers slow down too, so fewer requests are
+               sent exactly when the server is struggling, and latency is understated. This is
+               called coordinated omission.
+  open loop    (`rate` is set) Requests are due at times fixed before the run, whether or not
+               earlier ones were answered, like users who don't know about each other. Latency
+               counts from the moment a request was due, so a client that sends late can't hide it.
 
 What it records: one record per request, failures included. A request that times out or can't
 connect is a result, not something to drop; leaving failures out makes a struggling server look
@@ -39,6 +44,7 @@ import httpx2
 import numpy as np
 
 from inferbench import __version__
+from inferbench.arrivals import PATTERNS, arrivals
 from inferbench.models import load_digits_split
 from inferbench.percentiles import percentile
 from inferbench.server import MAX_IMAGES
@@ -47,6 +53,7 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 LAG_PROBE_S = 0.001
 MAX_CONCURRENCY = 256
 MAX_DURATION = 3600
+MAX_RATE = 5_000
 
 
 class LoadError(ValueError):
@@ -63,6 +70,16 @@ class LoadConfig:
     timeout: float = 10.0        # seconds before a request counts as timed out
     seed: int = 0                # which images are sent, in which order
     backoff_ms: float = 0.0      # after a 503 (server busy or late), wait this long before sending again
+    rate: float | None = None    # open loop: requests due per second (`concurrency` is then unused)
+    arrivals: str = "poisson"    # open loop: "poisson" (random gaps) or "even"
+    max_in_flight: int = 200     # open loop: a request due while this many are unanswered isn't sent
+
+    @property
+    def method(self) -> str:
+        if self.rate is None:
+            return "closed loop: each worker waits for an answer before sending again"
+        return (f"open loop: {self.arrivals} arrivals at {self.rate:g}/s, whatever the server does; "
+                f"latency counts from when a request was due")
 
     def check(self) -> None:
         parts = urlsplit(self.url)
@@ -79,6 +96,17 @@ class LoadConfig:
                                        ("backoff_ms", self.backoff_ms / 1000, 0, 60)]:
             if not low <= value <= high:
                 raise LoadError(f"{name} must be between {low} and {high} seconds, got {value}")
+        if self.rate is None:
+            return
+        if isinstance(self.rate, bool) or not isinstance(self.rate, (int, float)) or not 0.1 <= self.rate <= MAX_RATE:
+            raise LoadError(f"rate must be from 0.1 to {MAX_RATE} requests per second, got {self.rate!r}")
+        if self.arrivals not in PATTERNS:
+            raise LoadError(f"arrivals must be one of {', '.join(PATTERNS)}, got {self.arrivals!r}")
+        cap = self.max_in_flight
+        if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= MAX_CONCURRENCY:
+            raise LoadError(f"max_in_flight must be a whole number from 1 to {MAX_CONCURRENCY}, got {cap!r}")
+        if self.backoff_ms:
+            raise LoadError("backoff_ms has no meaning in an open loop: arrivals don't wait for answers")
 
 
 @dataclass
@@ -86,16 +114,22 @@ class Record:
     """One request and what happened to it. Times are seconds since the run started."""
 
     phase: str                   # "first", "warmup", or "measure"
-    worker: int
+    worker: int                  # always 0 in an open loop, which has no workers
     sent: float
-    latency_ms: float            # until the answer arrived, or until it failed
+    latency_ms: float            # from `due` or else `sent`, until the answer arrived or it failed
     status: int | None           # HTTP status, or None if there was no answer
-    error: str = ""              # "timeout", "connect", "protocol", "http 503", ... ; empty if fine
+    error: str = ""              # "timeout", "connect", "protocol", "http 503", "not sent", ... ; empty if fine
     images: int = 0
     correct: int | None = None   # how many predictions were right; None if there was no answer
     queue_ms: float | None = None      # the server's own timings, when it answered
     inference_ms: float | None = None
     server_batch: int | None = None
+    due: float | None = None     # open loop: when it was meant to be sent
+
+    @property
+    def start(self) -> float:
+        """The moment latency is counted from."""
+        return self.sent if self.due is None else self.due
 
     @property
     def ok(self) -> bool:
@@ -174,17 +208,21 @@ def expected_answers(server: dict, images: np.ndarray, labels: np.ndarray) -> li
 
 
 async def _send(client, inputs: Inputs, server: dict, phase: str, worker: int, clock0: float,
-                timeout_s: float) -> Record:
+                timeout_s: float, due: float | None = None) -> Record:
+    """Send one request. `due` is when an open loop meant to send it, on the perf_counter clock."""
     images, labels = inputs.take()
     body = json.dumps({"inputs": images.tolist()})
     sent = time.perf_counter()
+    start = sent if due is None else due
+    due_offset = None if due is None else due - clock0
     try:
         response = await client.post("/v1/predict", content=body, headers={"content-type": "application/json"})
     except httpx2.HTTPError as exc:
-        return Record(phase, worker, sent - clock0, (time.perf_counter() - sent) * 1000, None,
-                      classify_error(exc), len(images))
-    latency_ms = (time.perf_counter() - sent) * 1000
-    record = Record(phase, worker, sent - clock0, latency_ms, response.status_code, images=len(images))
+        return Record(phase, worker, sent - clock0, (time.perf_counter() - start) * 1000, None,
+                      classify_error(exc), len(images), due=due_offset)
+    latency_ms = (time.perf_counter() - start) * 1000
+    record = Record(phase, worker, sent - clock0, latency_ms, response.status_code, images=len(images),
+                    due=due_offset)
     if response.status_code == 200 and latency_ms > timeout_s * 1000:
         # The answer came, but after the client's limit; a client that gives up at that point
         # can't use it. This happens when the client's own event loop is running late: the
@@ -218,7 +256,8 @@ async def run_load(config: LoadConfig) -> Run:
     """Run one load test and return every request it made."""
     config.check()
     inputs = Inputs(config.images, config.seed)
-    limits = httpx2.Limits(max_connections=config.concurrency, max_keepalive_connections=config.concurrency)
+    connections = config.concurrency if config.rate is None else config.max_in_flight
+    limits = httpx2.Limits(max_connections=connections, max_keepalive_connections=connections)
     async with httpx2.AsyncClient(base_url=config.url, timeout=config.timeout, limits=limits) as client:
         try:
             info = (await client.get("/v1/model")).json()
@@ -242,6 +281,26 @@ async def run_load(config: LoadConfig) -> Run:
                     # refused worker resends at once and the client spins at full speed.
                     await asyncio.sleep(config.backoff_ms / 1000)
 
+        async def open_loop(start: float) -> None:
+            in_flight: set[asyncio.Task] = set()
+            for offset in arrivals(config.rate, config.warmup + config.duration, config.arrivals, config.seed):
+                due = start + offset
+                # Always yields, even when behind, so answers are still read while catching up.
+                await asyncio.sleep(max(due - time.perf_counter(), 0))
+                phase = "warmup" if due < warmup_end else "measure"
+                if len(in_flight) >= config.max_in_flight:
+                    # Sending later instead would quietly turn this back into a closed loop.
+                    now = time.perf_counter()
+                    run.records.append(Record(phase, 0, now - clock0, max(now - due, 0) * 1000, None, "not sent",
+                                              config.images, due=due - clock0))
+                    continue
+                task = asyncio.create_task(_send(client, inputs, info, phase, 0, clock0, config.timeout, due))
+                in_flight.add(task)
+                task.add_done_callback(in_flight.discard)
+                task.add_done_callback(lambda t: run.records.append(t.result()) if not t.cancelled() else None)
+            while in_flight:  # requests that were due before the end still count
+                await asyncio.wait(in_flight)
+
         lags: list[float] = []
 
         async def lag_probe() -> None:
@@ -251,17 +310,20 @@ async def run_load(config: LoadConfig) -> Run:
                 if now >= warmup_end:
                     lags.append(max((time.perf_counter() - now - LAG_PROBE_S) * 1000, 0.0))
 
-        await asyncio.gather(lag_probe(), *(worker(n) for n in range(config.concurrency)))
+        if config.rate is None:
+            await asyncio.gather(lag_probe(), *(worker(n) for n in range(config.concurrency)))
+        else:
+            await asyncio.gather(lag_probe(), open_loop(warmup_end - config.warmup))
         if lags:
             run.loop_lag = {"p50_ms": round(percentile(lags, 50), 3), "p99_ms": round(percentile(lags, 99), 3),
                             "max_ms": round(max(lags), 3), "samples": len(lags)}
-        # Measured time runs from the first measured request being sent to the last measured
+        # Measured time runs from the first measured request being sent (or due) to the last measured
         # answer, both taken from the records, so the summary always agrees with them. It runs
         # past the deadline: requests sent before it count, so the time they take must too.
         measured = run.measured()
         if measured:
-            run.measured_seconds = (max(r.sent + r.latency_ms / 1000 for r in measured)
-                                    - min(r.sent for r in measured))
+            run.measured_seconds = (max(r.start + r.latency_ms / 1000 for r in measured)
+                                    - min(r.start for r in measured))
     return run
 
 
@@ -279,6 +341,7 @@ def summary(run: Run) -> dict:
         # Unrounded: a results file must reproduce its own numbers when read back. (Rounding
         # this to milliseconds once made throughput recomputed from a file differ by 0.1/s.)
         "measured_seconds": run.measured_seconds,
+        "offered_per_second": run.config.rate,
         "ok_per_second": round(len(ok) / run.measured_seconds, 1) if run.measured_seconds else 0.0,
         "images_per_second": round(sum(r.images for r in ok) / run.measured_seconds, 1) if run.measured_seconds else 0.0,
         "mean_latency_ms": round(sum(r.latency_ms for r in ok) / len(ok), 3) if ok else None,
@@ -292,7 +355,7 @@ def write_results(run: Run, path: Path) -> None:
     """JSON Lines: a header describing the run, one line per request, then a summary."""
     path.parent.mkdir(parents=True, exist_ok=True)
     header = {"type": "run", "started_at": run.started_at, "config": asdict(run.config),
-              "method": "closed loop: each worker waits for an answer before sending again",
+              "method": run.config.method,
               "server": run.server, "machine": run.machine}
     tmp = path.with_name(path.name + ".tmp")
     with tmp.open("w", encoding="utf-8") as out:
