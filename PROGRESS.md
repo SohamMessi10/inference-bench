@@ -193,6 +193,18 @@ The full plan is in [`docs/design.md`](docs/design.md).
 - Audit: no leftover debugging code; the three broad exception handlers are deliberate (a model
   failure becomes a clean 500, logged in full on the server).
 
+### Milestone 7: the open loop (2026-12-31)
+- `arrivals.py` plans when requests are due (random or even gaps, from a seed). `run_load` with a `rate`
+  sends on that plan, counts latency from when each request was due, and records requests it couldn't
+  send. `ibench load --rate`.
+- Reports name each run's method and warn about mixed tables, servers that fell behind, and unsent
+  requests.
+- `serve --pause-ms --pause-every` stops the model on purpose. `ibench experiment pauses` measures one such
+  server both ways: p99 13.1–13.8 ms with a closed loop, 471–474 ms with an open one (3 runs).
+- `ibench experiment overload --rate` tested a claim the docs had made without evidence. It held.
+- Bug found while measuring: repeats used one seed, so three open-loop runs had identical arrivals and
+  looked like strong agreement. Added `--seed` to the experiments and measured again.
+
 ## Commands verified
 
 | Where | Python | Command | Result |
@@ -209,10 +221,12 @@ The full plan is in [`docs/design.md`](docs/design.md).
 | Claude's Linux workspace | 3.12, 3.13, 3.14 | `python -m pytest`, dev and ci profiles | 144 passed (milestone 6) |
 | Claude's Linux workspace | 3.13 | the README's commands, as a new user, from a fresh clone | all worked |
 | Claude's Linux workspace | 3.13 | `ibench experiment overload` ×3, `ibench experiment batching` ×3 more | docs/overload.md, docs/batching.md |
+| Claude's Linux workspace | 3.13 | `python -m pytest` | 178 passed (milestone 7) |
+| Claude's Linux workspace | 3.13 | `ibench experiment pauses` and `overload --rate 150`, seeds 1 to 3 | docs/pauses.md, docs/overload.md |
 
 ## Next
 
-Possible extensions: an open-loop load mode, a real ONNX or PyTorch model, an HTML report with
+Possible extensions: batching measured with an open loop, a real ONNX or PyTorch model, an HTML report with
 charts, and running the client on a separate machine.
 
 ## Concepts to review
@@ -222,6 +236,8 @@ charts, and running the client on a separate machine.
 - Thread pools in FastAPI: plain `def` endpoints, anyio's default of 40, and why to set it.
 - Why a test client isn't enough: testing against a real server process.
 - Closed-loop load and coordinated omission: why it understates latency under overload.
+- Open-loop load: why latency counts from when a request was due, and when each method is right.
+- Why repeats need different seeds.
 - Why failures must stay in the results, and why answers are checked under load.
 - Saturation: throughput flattens at the server's capacity while latency keeps growing.
 - Nearest-rank percentiles, and why a p99 needs about 1,000 samples.

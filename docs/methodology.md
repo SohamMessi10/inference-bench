@@ -17,11 +17,18 @@ follows to avoid them, and where each one is enforced.
 
 ## 2. Send load honestly, and say how
 
-- **Closed loop.** Each worker sends a request, waits for the answer, then sends the next. This
-  is simple and doesn't overload the client, but it has a known blind spot: when the server slows
-  down, the workers slow down too, so fewer requests are sent exactly when the server is
-  struggling, and latency under overload is understated ("coordinated omission"). Every report
-  says the load was closed-loop. An open-loop mode is a possible extension.
+- **Closed loop** (`--concurrency`). Each worker sends a request, waits for the answer, then sends the
+  next. This is simple and doesn't overload the client, but it has a known blind spot: when the
+  server slows down, the workers slow down too, so fewer requests are sent exactly when the server
+  is struggling, and latency is understated ("coordinated omission").
+- **Open loop** (`--rate`). Requests are due at times fixed before the run, at random moments by default,
+  whatever the server does. **Latency counts from when a request was due,** not from when it was sent, so
+  a client that falls behind can't hide it. On a server that stops now and then the two methods gave a
+  p99 of 13 ms and 470 ms ([`pauses.md`](pauses.md)).
+- **A request that can't be sent is a failure.** When too many are unanswered, the next one is recorded as
+  `not sent`. Sending it later would quietly turn the test back into a closed loop.
+- **Every report says which was used,** warns when a table mixes the two, and warns when a server didn't
+  keep up with the rate.
 - **Warmup is recorded but not counted.** The first requests to a process are slower; they're in
   the results file, marked `warmup`, and excluded from the numbers.
 - **Cold start is measured separately** (`ibench coldstart`), by starting a fresh server for each
@@ -65,6 +72,8 @@ follows to avoid them, and where each one is enforced.
 - Experiments are reported as **ranges over repeated runs,** not single numbers. On the build
   machine, the same batching experiment gave +36% in one run and +105% in another at 64 workers:
   the direction held every time; the size did not.
+- **Repeats use different seeds.** With the same seed an open loop gets the same arrivals, so three
+  repeats agree more than they should. An early set of runs here did exactly that.
 - **Comparisons change one thing.** In the batching experiment both servers allow the same number
   of model calls at once (threads = batch workers), so the difference is batching alone.
 

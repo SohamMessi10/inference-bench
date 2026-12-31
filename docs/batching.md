@@ -74,7 +74,8 @@ was not.
 
 ## Caveats
 
-- Closed-loop load understates latency under overload, in both modes.
+- Closed-loop load understates latency under overload, in both modes. The tool can now send load at a
+  fixed rate (`ibench load --rate`), but this experiment has not been repeated that way.
 - Client and server share 2 CPUs. At high concurrency the load generator competes with the
   server, and its measured event-loop lag shows it. A separate client machine, or a laptop with
   more cores, would give cleaner numbers at 64 workers.

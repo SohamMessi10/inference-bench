@@ -38,7 +38,7 @@ failures needed to trust it.
 6. Overload protection and an overload experiment: a bounded queue and a deadline, injected
    model failures, and a comparison of what the server computed with what clients received.
 
-**Not built (possible extensions):** an open-loop (fixed arrival rate) mode; an HTML report with
+**Not built (possible extensions):** an HTML report with
 charts; comparing model versions; streaming responses; running in containers.
 
 ## User flow
@@ -116,7 +116,7 @@ grants no CORS, caps request size, and validates every input strictly. No secret
 
 ## Measurement methodology
 
-The rules every number follows (closed loop, warmup, failures kept, the percentile sample rule,
+The rules every number follows (closed or open loop, warmup, failures kept, the percentile sample rule,
 client lag, late answers, ranges over runs) are in [`methodology.md`](methodology.md).
 
 ## Testing strategy
