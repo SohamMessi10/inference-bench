@@ -162,9 +162,11 @@ class OverloadConfig:
     fixed_ms: float = 20.0
     per_item_ms: float = 0.0
     rate: float | None = None     # open loop instead: this many requests per second, and nobody backs off
+    seed: int = 0                 # change it between repeats, or every open-loop run gets the same arrivals
 
     def load(self, url: str) -> LoadConfig:
-        common = {"url": url, "duration": self.duration, "warmup": self.warmup, "timeout": self.client_timeout}
+        common = {"url": url, "duration": self.duration, "warmup": self.warmup, "timeout": self.client_timeout,
+                  "seed": self.seed}
         if self.rate is not None:
             return LoadConfig(rate=self.rate, **common)
         return LoadConfig(concurrency=self.concurrency, backoff_ms=self.backoff_ms, **common)
@@ -247,7 +249,7 @@ def render_overload(config: OverloadConfig, rows: list[dict]) -> str:
         "",
         f"{load}, clients give up after {config.client_timeout * 1000:g} ms; "
         f"{config.threads} model threads; {config.warmup:g} s warmup and {config.duration:g} s measured per mode. "
-        f"{refused} 'late' answers "
+        f"{refused} Seed {config.seed}. 'late' answers "
         "came after the client's limit. Client lag is how late the load generator's own event loop ran (p99); "
         "if it is large, the client, not the server, was the bottleneck.",
         "",
@@ -280,6 +282,7 @@ class PausesConfig:
     fixed_ms: float = 5.0
     pause_ms: float = 500.0
     pause_every: float = 5.0
+    seed: int = 0                 # change it between repeats, or every open-loop run gets the same arrivals
 
     def check(self) -> None:
         periods = self.duration / self.pause_every if self.pause_every > 0 else 0
@@ -306,7 +309,8 @@ def run_pauses(config: PausesConfig, models_dir: Path, out_dir: Path | None = No
     with ServerProcess(*config.server_args(), models_dir=models_dir) as server:
         for label, how in loops:
             progress(f"{label} ...")
-            run = asyncio.run(run_load(LoadConfig(url=server.url, duration=config.duration, warmup=config.warmup, **how)))
+            run = asyncio.run(run_load(LoadConfig(url=server.url, duration=config.duration, warmup=config.warmup,
+                                                  seed=config.seed, **how)))
             write_results(run, out_dir / f"{label.split()[0]}.jsonl")
             m = run_metrics(run, label)
             latencies = [r.latency_ms for r in run.measured() if r.ok]
@@ -339,7 +343,7 @@ def render_pauses(config: PausesConfig, rows: list[dict]) -> str:
         f"A synthetic model ({config.fixed_ms:g} ms a call, {config.threads} threads) that stops completely for "
         f"{config.pause_ms:g} ms every {config.pause_every:g} s. Closed loop: {config.concurrency} workers. Open loop: "
         f"{config.rate:g} requests/s at random moments. {config.warmup:g} s warmup and {config.duration:g} s measured each. "
-        f"Slow means {config.pause_ms / 5:g} ms or more.",
+        f"Seed {config.seed}. Slow means {config.pause_ms / 5:g} ms or more.",
         "",
         "| Load | Requests | Answered /s | p50 ms | p95 ms | p99 ms | Slowest ms | Slow requests | Client lag p99 ms |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",

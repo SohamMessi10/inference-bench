@@ -192,17 +192,18 @@ def test_pauses_conclusion_is_computed_from_the_rows():
 def test_overload_can_use_workers_or_a_rate():
     closed = OverloadConfig().load("http://127.0.0.1:8000")
     assert (closed.concurrency, closed.rate, closed.backoff_ms) == (16, None, 20.0)
-    opened = OverloadConfig(rate=150).load("http://127.0.0.1:8000")
-    assert (opened.rate, opened.backoff_ms, opened.timeout) == (150, 0.0, 0.1)
+    opened = OverloadConfig(rate=150, seed=7).load("http://127.0.0.1:8000")
+    assert (opened.rate, opened.backoff_ms, opened.timeout, opened.seed) == (150, 0.0, 0.1, 7)
     opened.check()  # an open loop refuses a backoff, so none may be passed on
 
 
 def test_an_open_loop_overload_run_says_so(capsys, tmp_path):
     assert main(["experiment", "overload", "--rate", "150", "--duration", "1", "--warmup", "0.5",
-                 "-o", str(tmp_path)]) == EXIT_OK
+                 "--seed", "7", "-o", str(tmp_path)]) == EXIT_OK
     assert "150 requests/s each" in capsys.readouterr().out
     report = (tmp_path / "report.md").read_text()
     assert "150 requests/s at random moments, open loop" in report and "workers" not in report
+    assert "Seed 7." in report
 
 
 def test_a_rate_and_workers_together_are_a_usage_error():

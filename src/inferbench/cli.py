@@ -125,6 +125,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "at this rate instead of workers")
     exp.add_argument("--pause-ms", type=float, default=None, help="pauses: how long each lasts (500)")
     exp.add_argument("--pause-every", type=float, default=None, help="pauses: seconds from one to the next (5)")
+    exp.add_argument("--seed", type=int, default=None,
+                     help="overload and pauses: which requests arrive when (0); change it between repeats")
     exp.add_argument("-o", "--output", type=Path, help="folder for the results (default: results/<name>-...)")
     return parser
 
@@ -153,7 +155,7 @@ def pauses_command(args, parser) -> int:
     _one_worker_count(args, parser)
     config = _with_defaults(PausesConfig, args, concurrency="concurrency", rate="rate", duration="duration",
                             warmup="warmup", threads="threads", fixed_ms="fixed_ms", pause_ms="pause_ms",
-                            pause_every="pause_every")
+                            pause_every="pause_every", seed="seed")
     print(f"1 server, 2 runs of {config.warmup:g} + {config.duration:g} s", flush=True)
     try:
         out_dir, rows = run_pauses(config, args.models_dir, args.output,
@@ -175,7 +177,7 @@ def overload_command(args, parser) -> int:
     _one_worker_count(args, parser)
     if args.rate is not None and (args.concurrency is not None or args.backoff_ms is not None):
         parser.error("--rate replaces --concurrency and --backoff-ms: an open loop has no workers to count or hold back")
-    config = _with_defaults(OverloadConfig, args, rate="rate", model="model", concurrency="concurrency", duration="duration",
+    config = _with_defaults(OverloadConfig, args, rate="rate", seed="seed", model="model", concurrency="concurrency", duration="duration",
                             warmup="warmup", threads="threads", client_timeout="client_timeout",
                             max_waiting="max_waiting", deadline_ms="deadline_ms", backoff_ms="backoff_ms",
                             fixed_ms="fixed_ms", per_item_ms="per_item_ms")
