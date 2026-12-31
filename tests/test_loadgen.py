@@ -212,6 +212,22 @@ def test_load_command(capsys, tmp_path, monkeypatch):
     assert len(files) == 1 and f"every request is in {files[0].relative_to(tmp_path)}" in out
 
 
+def test_load_command_with_a_rate(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with Served(synthetic(fixed_ms=2)) as served:
+        assert main(["load", "--url", served.url, "--rate", "50", "--arrivals", "even", "--duration", "0.4",
+                     "--warmup", "0"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "with 50 requests/s (even arrivals)" in out and "20 requests in" in out
+    assert len(list((tmp_path / "results").glob("synthetic-r50-*.jsonl"))) == 1
+
+
+def test_load_command_takes_workers_or_a_rate_not_both():
+    with pytest.raises(SystemExit) as caught:
+        main(["load", "--rate", "50", "--concurrency", "4"])
+    assert caught.value.code == 2
+
+
 def test_load_command_fails_when_every_request_fails(capsys, tmp_path):
     with Served(synthetic(fixed_ms=300)) as served:
         code = main(["load", "--url", served.url, "--duration", "0.3", "--warmup", "0", "--timeout", "0.05",

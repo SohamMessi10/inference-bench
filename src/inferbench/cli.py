@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from inferbench import __version__
+from inferbench.arrivals import PATTERNS
 from inferbench.models import DIGITS_MODELS, ModelError, load_model, train_digits
 
 EXIT_OK, EXIT_MODEL, EXIT_USAGE = 0, 1, 2
@@ -60,17 +61,26 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--per-item-ms", type=float, default=0.5, help="synthetic model: cost per input")
 
     load = commands.add_parser("load", help="send load to a running server and record every request",
-                               description="Closed-loop load: each worker waits for an answer before sending "
-                                           "the next request. Every request is recorded, failures included.")
+                               description="By default each worker waits for an answer before sending the next "
+                                           "request (a closed loop). With --rate, requests are sent on a schedule "
+                                           "whatever the server does (an open loop), as independent users would. "
+                                           "Every request is recorded, failures included.")
     load.add_argument("--url", default="http://127.0.0.1:8000", help="the server (this computer only)")
-    load.add_argument("--concurrency", type=int, default=4, help="workers sending at once (default 4)")
+    how = load.add_mutually_exclusive_group()
+    how.add_argument("--concurrency", type=int, default=4, help="closed loop: workers sending at once (default 4)")
+    how.add_argument("--rate", type=float, default=None, help="open loop: requests per second")
+    load.add_argument("--arrivals", choices=PATTERNS, default="poisson",
+                      help="open loop: random gaps like independent users, or even ones (default poisson)")
+    load.add_argument("--max-in-flight", type=int, default=200,
+                      help="open loop: most unanswered requests at once; more are recorded as not sent (default 200)")
     load.add_argument("--duration", type=float, default=10.0, help="seconds of measured load (default 10)")
     load.add_argument("--warmup", type=float, default=2.0, help="seconds of load before measuring (default 2)")
     load.add_argument("--images", type=int, default=1, help="images per request, 1 to 64 (default 1)")
     load.add_argument("--timeout", type=float, default=10.0, help="seconds before a request times out (default 10)")
-    load.add_argument("--seed", type=int, default=0, help="which images are sent, in which order (default 0)")
+    load.add_argument("--seed", type=int, default=0,
+                      help="which images are sent, in which order, and when in an open loop (default 0)")
     load.add_argument("-o", "--output", type=Path,
-                      help="results file (default: results/<model>-c<concurrency>-<time>.jsonl)")
+                      help="results file (default: results/<model>-c<concurrency>-<time>.jsonl, or -r<rate>)")
 
     report = commands.add_parser("report", help="compare results files in one table")
     report.add_argument("files", nargs="+", type=Path, help="results files written by ibench load")
@@ -225,18 +235,23 @@ def run_load_command(args) -> int:
     from inferbench.loadgen import LoadConfig, LoadError, run_load, summary, write_results
 
     config = LoadConfig(url=args.url, concurrency=args.concurrency, duration=args.duration, warmup=args.warmup,
-                        images=args.images, timeout=args.timeout, seed=args.seed)
+                        images=args.images, timeout=args.timeout, seed=args.seed, rate=args.rate,
+                        arrivals=args.arrivals, max_in_flight=args.max_in_flight)
     try:
         config.check()
-        workers = "1 worker" if config.concurrency == 1 else f"{config.concurrency} workers"
-        print(f"loading {config.url} with {workers}, {config.images} image(s) per request: "
+        if config.rate is not None:
+            how = f"{config.rate:g} requests/s ({config.arrivals} arrivals)"
+        else:
+            how = "1 worker" if config.concurrency == 1 else f"{config.concurrency} workers"
+        print(f"loading {config.url} with {how}, {config.images} image(s) per request: "
               f"{config.warmup:g} s warmup, then {config.duration:g} s measured ...", flush=True)
         run = asyncio.run(run_load(config))
     except LoadError as exc:
         print(f"ibench: {exc}", file=sys.stderr)
         return EXIT_MODEL
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = args.output or Path("results") / f"{run.server.get('name', 'server')}-c{config.concurrency}-{stamp}.jsonl"
+    load = f"c{config.concurrency}" if config.rate is None else f"r{config.rate:g}"
+    path = args.output or Path("results") / f"{run.server.get('name', 'server')}-{load}-{stamp}.jsonl"
     write_results(run, path)
     s = summary(run)
     kind = run.server.get("kind", "?")
