@@ -248,3 +248,93 @@ def render_overload(config: OverloadConfig, rows: list[dict]) -> str:
                    f"{r['server_answered']} | {r['wasted']} | {ms(r.get('client_lag_p99'))} |")
     out += ["", "## What it shows", ""] + [f"- {line}" for line in overload_conclusion(rows)]
     return "\n".join(out) + "\n"
+
+
+# --- the pauses experiment ------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PausesConfig:
+    """One server that stops now and then, measured by a closed loop and by an open one.
+
+    The run lasts a whole number of pause periods, so both loops meet the same number of pauses
+    whenever they start. The open loop's rate is far below what the server can do, so what it
+    finds is the pauses and not a lack of capacity.
+    """
+
+    concurrency: int = 4          # closed loop
+    rate: float = 100.0           # open loop, requests per second
+    duration: float = 15.0
+    warmup: float = 1.0
+    threads: int = 4
+    fixed_ms: float = 5.0
+    pause_ms: float = 500.0
+    pause_every: float = 5.0
+
+    def check(self) -> None:
+        periods = self.duration / self.pause_every if self.pause_every > 0 else 0
+        if periods < 1 or abs(periods - round(periods)) > 1e-9:
+            raise ValueError(f"the duration must be a whole number of pause periods ({self.pause_every:g} s each), "
+                             f"got {self.duration:g} s")
+
+    @property
+    def paused_share(self) -> float:
+        return self.pause_ms / 1000 / self.pause_every
+
+    def server_args(self) -> list[str]:
+        return ["--model", "synthetic", "--threads", str(self.threads), "--fixed-ms", str(self.fixed_ms),
+                "--per-item-ms", "0", "--pause-ms", str(self.pause_ms), "--pause-every", str(self.pause_every)]
+
+
+def run_pauses(config: PausesConfig, models_dir: Path, out_dir: Path | None = None,
+               progress=print) -> tuple[Path, list[dict]]:
+    config.check()
+    out_dir = out_dir or Path("results") / f"pauses-{datetime.now():%Y%m%d-%H%M%S}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    loops = [("closed loop", {"concurrency": config.concurrency}), ("open loop", {"rate": config.rate})]
+    rows = []
+    with ServerProcess(*config.server_args(), models_dir=models_dir) as server:
+        for label, how in loops:
+            progress(f"{label} ...")
+            run = asyncio.run(run_load(LoadConfig(url=server.url, duration=config.duration, warmup=config.warmup, **how)))
+            write_results(run, out_dir / f"{label.split()[0]}.jsonl")
+            m = run_metrics(run, label)
+            latencies = [r.latency_ms for r in run.measured() if r.ok]
+            # Slow: a fifth of a pause or more. Ordinary requests take a few milliseconds.
+            slow = sum(ms >= config.pause_ms / 5 for ms in latencies)
+            rows.append({"loop": label, "requests": m.requests, "ok": m.ok, "per_second": m.ok_per_second,
+                         "p50": m.latency[50], "p95": m.latency[95], "p99": m.latency[99],
+                         "max": max(latencies, default=None), "slow": slow, "client_lag_p99": m.client_lag_p99})
+    (out_dir / "report.md").write_text(render_pauses(config, rows), encoding="utf-8")
+    return out_dir, rows
+
+
+def pauses_conclusion(config: PausesConfig, rows: list[dict]) -> list[str]:
+    lines = [f"The server was stopped {config.paused_share:.0%} of the time, so that is the share of users arriving at "
+             f"random moments who met a pause."]
+    for r in rows:
+        share = r["slow"] / r["ok"] if r["ok"] else 0.0
+        p99 = "too few requests for a p99" if r["p99"] is None else f"p99 {r['p99']:.1f} ms"
+        lines.append(f"{r['loop']}: {r['slow']} of {r['ok']} requests ({share:.2%}) were slow; {p99}.")
+    return lines
+
+
+def render_pauses(config: PausesConfig, rows: list[dict]) -> str:
+    def ms(v):
+        return "-" if v is None else f"{v:.1f}"
+
+    out = [
+        "# Pauses experiment: the same server, measured two ways",
+        "",
+        f"A synthetic model ({config.fixed_ms:g} ms a call, {config.threads} threads) that stops completely for "
+        f"{config.pause_ms:g} ms every {config.pause_every:g} s. Closed loop: {config.concurrency} workers. Open loop: "
+        f"{config.rate:g} requests/s at random moments. {config.warmup:g} s warmup and {config.duration:g} s measured each. "
+        f"Slow means {config.pause_ms / 5:g} ms or more.",
+        "",
+        "| Load | Requests | Answered /s | p50 ms | p95 ms | p99 ms | Slowest ms | Slow requests | Client lag p99 ms |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        out.append(f"| {r['loop']} | {r['requests']} | {r['per_second']:.1f} | {ms(r['p50'])} | {ms(r['p95'])} | "
+                   f"{ms(r['p99'])} | {ms(r['max'])} | {r['slow']} | {ms(r['client_lag_p99'])} |")
+    out += ["", "## What it shows", ""] + [f"- {line}" for line in pauses_conclusion(config, rows)]
+    return "\n".join(out) + "\n"

@@ -98,19 +98,20 @@ def build_parser() -> argparse.ArgumentParser:
     cold.add_argument("-o", "--output", type=Path, help="also save the results as JSON")
 
     exp = commands.add_parser("experiment", help="run a whole experiment: servers, load, and report")
-    exp.add_argument("name", choices=["batching", "overload"],
+    exp.add_argument("name", choices=["batching", "overload", "pauses"],
                      help="batching: the same load with and without batching; overload: heavy load with impatient "
-                          "clients, against a server with and without a bounded queue and a deadline")
+                          "clients, against a server with and without a bounded queue and a deadline; "
+                          "pauses: a server that stops now and then, measured by a closed and an open loop")
     # Unset options take the chosen experiment's own defaults (see ExperimentConfig and OverloadConfig).
     exp.add_argument("--model", default=None, choices=[*DIGITS_MODELS, "synthetic"],
                      help="batching: digits-large; overload: synthetic, 20 ms a call")
     exp.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     exp.add_argument("--concurrency", default=None,
-                     help="batching: worker counts, comma separated (1,4,16,64); overload: one count (16)")
-    exp.add_argument("--duration", type=float, default=None, help="measured seconds per run (default 5)")
+                     help="batching: worker counts, comma separated (1,4,16,64); overload and pauses: one count (16, 4)")
+    exp.add_argument("--duration", type=float, default=None, help="measured seconds per run (default 5; pauses: 15)")
     exp.add_argument("--warmup", type=float, default=None, help="warmup seconds per run (default 1)")
     exp.add_argument("--images", type=int, default=None, help="batching: images per request (default 1)")
-    exp.add_argument("--threads", type=int, default=None, help="model threads (batching 4, overload 2)")
+    exp.add_argument("--threads", type=int, default=None, help="model threads (batching and pauses 4, overload 2)")
     exp.add_argument("--batch-wait-ms", type=float, default=None, help="batching: default 2")
     exp.add_argument("--batch-max-images", type=int, default=None, help="batching: default 64")
     exp.add_argument("--fixed-ms", type=float, default=None, help="synthetic model: cost per call")
@@ -120,6 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
     exp.add_argument("--deadline-ms", type=float, default=None, help="overload: the server's deadline (60)")
     exp.add_argument("--backoff-ms", type=float, default=None,
                      help="overload: how long a refused client waits before sending again (20)")
+    exp.add_argument("--rate", type=float, default=None, help="pauses: the open loop's requests per second (100)")
+    exp.add_argument("--pause-ms", type=float, default=None, help="pauses: how long each lasts (500)")
+    exp.add_argument("--pause-every", type=float, default=None, help="pauses: seconds from one to the next (5)")
     exp.add_argument("-o", "--output", type=Path, help="folder for the results (default: results/<name>-...)")
     return parser
 
@@ -130,15 +134,44 @@ def _with_defaults(config_class, args, **fields):
     return config_class(**given)
 
 
-def overload_command(args, parser) -> int:
-    from inferbench.experiment import OverloadConfig, overload_conclusion, run_overload
-    from inferbench.procs import ServerStartError
-
+def _one_worker_count(args, parser) -> None:
     if args.concurrency is not None:
         try:
             args.concurrency = int(args.concurrency)
         except ValueError:
-            parser.error(f"--concurrency must be one whole number for the overload experiment, got {args.concurrency!r}")
+            parser.error(f"--concurrency must be one whole number for the {args.name} experiment, "
+                         f"got {args.concurrency!r}")
+
+
+def pauses_command(args, parser) -> int:
+    from inferbench.experiment import PausesConfig, pauses_conclusion, run_pauses
+    from inferbench.procs import ServerStartError
+
+    if args.model not in (None, "synthetic"):
+        parser.error("the pauses experiment uses the synthetic model")
+    _one_worker_count(args, parser)
+    config = _with_defaults(PausesConfig, args, concurrency="concurrency", rate="rate", duration="duration",
+                            warmup="warmup", threads="threads", fixed_ms="fixed_ms", pause_ms="pause_ms",
+                            pause_every="pause_every")
+    print(f"1 server, 2 runs of {config.warmup:g} + {config.duration:g} s", flush=True)
+    try:
+        out_dir, rows = run_pauses(config, args.models_dir, args.output,
+                                   progress=lambda line: print(f"  {line}", flush=True))
+    except (ValueError, ServerStartError) as exc:
+        print(f"ibench: {exc}", file=sys.stderr)
+        return EXIT_MODEL
+    print()
+    for line in pauses_conclusion(config, rows):
+        print(f"- {line}")
+    print(f"report: {out_dir / 'report.md'}")
+    return EXIT_OK
+
+
+def overload_command(args, parser) -> int:
+    from inferbench.experiment import OverloadConfig, overload_conclusion, run_overload
+    from inferbench.procs import ServerStartError
+
+    _one_worker_count(args, parser)
     config = _with_defaults(OverloadConfig, args, model="model", concurrency="concurrency", duration="duration",
                             warmup="warmup", threads="threads", client_timeout="client_timeout",
                             max_waiting="max_waiting", deadline_ms="deadline_ms", backoff_ms="backoff_ms",
@@ -164,6 +197,8 @@ def experiment_command(args, parser) -> int:
 
     if args.name == "overload":
         return overload_command(args, parser)
+    if args.name == "pauses":
+        return pauses_command(args, parser)
 
     if args.concurrency is not None:
         try:
