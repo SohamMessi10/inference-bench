@@ -189,6 +189,19 @@ def _server_stats(url: str) -> dict:
         return json.load(response)
 
 
+def _drained_stats(url: str, limit_s: float = 120.0) -> dict:
+    """The server's counts once it has finished with clients that already gave up.
+
+    An overloaded server can have seconds of such work left, and it all counts as wasted.
+    """
+    give_up_at = time.monotonic() + limit_s
+    while (stats := _server_stats(url))["in_progress"]:
+        if time.monotonic() > give_up_at:
+            raise ValueError(f"the server was still working through old requests after {limit_s:g} s")
+        time.sleep(0.05)
+    return stats
+
+
 def run_overload(config: OverloadConfig, models_dir: Path, out_dir: Path | None = None,
                  progress=print) -> tuple[Path, list[dict]]:
     out_dir = out_dir or Path("results") / f"overload-{config.model}-{datetime.now():%Y%m%d-%H%M%S}"
@@ -199,9 +212,7 @@ def run_overload(config: OverloadConfig, models_dir: Path, out_dir: Path | None 
         with ServerProcess(*config.server_args(extra), models_dir=models_dir) as server:
             before = _server_stats(server.url)
             run = asyncio.run(run_load(config.load(server.url)))
-            # Let answers to clients that already gave up finish, so the server's count is complete.
-            time.sleep(0.5)
-            after = _server_stats(server.url)
+            after = _drained_stats(server.url)
         write_results(run, out_dir / f"mode{index}.jsonl")
         m = run_metrics(run, label)
         computed = after["answered"] - before["answered"]

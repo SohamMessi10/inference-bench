@@ -183,3 +183,22 @@ def test_a_pause_delays_answers_but_does_not_change_them():
 def test_impossible_pauses_are_refused(pause_ms, every_s):
     with pytest.raises(ModelError):
         PausingModel(SyntheticModel(), pause_ms, every_s)
+
+
+# --- looking at a busy server ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("batching", [None, BatchSettings(1, 0)])
+def test_health_and_stats_answer_at_once_while_the_model_is_swamped(batching):
+    # One model thread and six requests of 300 ms. These answers must not wait in that line: whoever
+    # checks a server's health would take a busy one for a dead one and restart it.
+    with Served(create_app(SyntheticModel(300, 0), threads=1, batching=batching)) as served:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            waiting = [pool.submit(post, served.url) for _ in range(6)]
+            while stats(served.url)["in_progress"] < 6:
+                time.sleep(0.01)
+            for path in ("/health", "/v1/model", "/v1/stats"):
+                urllib.request.urlopen(served.url + path, timeout=1).close()
+            assert stats(served.url)["in_progress"] >= 4  # all that was well before the line cleared
+            assert [f.result()[0] for f in waiting] == [200] * 6
+        assert stats(served.url)["in_progress"] == 0

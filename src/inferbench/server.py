@@ -166,12 +166,14 @@ def create_app(model: Model, *, threads: int = DEFAULT_THREADS, batching: BatchS
                    "type": error.get("type", "")} for error in exc.errors()]
         return JSONResponse({"detail": errors[:MAX_ERRORS_SHOWN], "errors": len(errors)}, status_code=422)
 
+    # These three are async, so they run on the event loop. A plain `def` would share the model's
+    # threads and wait in the same line, and a busy server would look like a dead one.
     @app.get("/health")
-    def health() -> dict:
+    async def health() -> dict:
         return {"status": "ok"}
 
     @app.get("/v1/model")
-    def model_info() -> dict:
+    async def model_info() -> dict:
         server = {"threads": threads, "max_images": MAX_IMAGES, "batching": None,
                   "max_waiting": max_waiting, "deadline_ms": deadline_ms}
         if batching:
@@ -180,8 +182,8 @@ def create_app(model: Model, *, threads: int = DEFAULT_THREADS, batching: BatchS
         return model.info.to_json() | {"server": server}
 
     @app.get("/v1/stats")
-    def server_stats() -> dict:
-        return stats.snapshot()
+    async def server_stats() -> dict:
+        return stats.snapshot() | {"in_progress": in_progress}
 
     def model_failed() -> JSONResponse:
         # Logged in full on the server; the client learns only that the model failed.
