@@ -204,6 +204,8 @@ The full plan is in [`docs/design.md`](docs/design.md).
 - `ibench experiment overload --rate` tested a claim the docs had made without evidence. It held.
 - Bug found while measuring: repeats used one seed, so three open-loop runs had identical arrivals and
   looked like strong agreement. Added `--seed` to the experiments and measured again.
+- Mutation testing by hand: 10 deliberate bugs. Two survived, both about counting latency from when a
+  request was due; a test where the client itself falls behind now catches them.
 
 ## Commands verified
 
@@ -221,7 +223,7 @@ The full plan is in [`docs/design.md`](docs/design.md).
 | Claude's Linux workspace | 3.12, 3.13, 3.14 | `python -m pytest`, dev and ci profiles | 144 passed (milestone 6) |
 | Claude's Linux workspace | 3.13 | the README's commands, as a new user, from a fresh clone | all worked |
 | Claude's Linux workspace | 3.13 | `ibench experiment overload` ×3, `ibench experiment batching` ×3 more | docs/overload.md, docs/batching.md |
-| Claude's Linux workspace | 3.13 | `python -m pytest` | 178 passed (milestone 7) |
+| Claude's Linux workspace | 3.13 | `python -m pytest` | 179 passed (milestone 7) |
 | Claude's Linux workspace | 3.13 | `ibench experiment pauses` and `overload --rate 150`, seeds 1 to 3 | docs/pauses.md, docs/overload.md |
 
 ## Next

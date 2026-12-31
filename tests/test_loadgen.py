@@ -322,6 +322,28 @@ def test_a_slow_server_does_not_slow_an_open_loop_down():
     assert summary(opened)["ok_per_second"] <= 20.5 and summary(opened)["offered_per_second"] == 60
 
 
+def test_a_client_that_falls_behind_counts_its_own_delay():
+    # The client's event loop is blocked for 150 ms while requests keep falling due. They go out
+    # late, and that wait is part of the latency: the user was waiting too.
+    async def main(url):
+        async def hog():
+            await asyncio.sleep(0.3)
+            time.sleep(0.15)
+
+        run, _ = await asyncio.gather(run_load(LoadConfig(url=url, rate=100, arrivals="even", duration=0.8, warmup=0)),
+                                      hog())
+        return run
+
+    with Served(synthetic(fixed_ms=5)) as served:
+        run = asyncio.run(main(served.url))
+    measured = run.measured()
+    held_up = max(measured, key=lambda r: r.sent - r.due)
+    delay_ms = (held_up.sent - held_up.due) * 1000
+    assert delay_ms > 80 and held_up.latency_ms >= delay_ms + held_up.inference_ms
+    ends = max(r.due + r.latency_ms / 1000 for r in measured)
+    assert run.measured_seconds == pytest.approx(ends - min(r.due for r in measured), abs=1e-6)
+
+
 def test_requests_over_the_in_flight_limit_are_recorded_as_not_sent():
     with Served(synthetic(fixed_ms=400, threads=1)) as served:
         run = load(url=served.url, rate=50, arrivals="even", duration=0.4, warmup=0, max_in_flight=3)
