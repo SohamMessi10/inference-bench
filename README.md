@@ -153,7 +153,7 @@ The rules behind every number are in [`docs/methodology.md`](docs/methodology.md
 
 ## Testing
 
-179 tests on Python 3.12–3.14, in CI on Linux and macOS.
+181 tests on Python 3.12–3.14, in CI on Linux and macOS.
 
 - **Against real server processes,** under concurrent clients, not only an in-process test
   client: an earlier project of mine had a threading bug that only showed up that way.
