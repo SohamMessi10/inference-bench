@@ -100,14 +100,19 @@ def test_large_model_trains_and_is_accurate(tmp_path, digits):
     assert (tmp_path / "digits-large.npz").exists()
 
 
-def test_synthetic_model_is_labelled_and_takes_the_time_it_says():
+def test_synthetic_model_is_labelled_and_takes_the_time_it_says(monkeypatch):
     model = SyntheticModel(fixed_ms=20, per_item_ms=2)
     assert model.info.kind == "synthetic" and model.info.description.startswith("NOT A MODEL")
     batch = np.full((10, 64), 3.0)
+    # Check what it asks for, not only how long that took: a busy machine can wake a 40 ms sleep
+    # after 190 ms, as GitHub's macOS ones do.
+    asked, real_sleep = [], time.sleep
+    monkeypatch.setattr("inferbench.models.time.sleep", lambda s: (asked.append(s), real_sleep(s)))
     started = time.perf_counter()
     predictions = model.predict(batch)
     elapsed_ms = (time.perf_counter() - started) * 1000
-    assert 40 <= elapsed_ms < 80  # 20 + 2 × 10 = 40 ms, plus scheduling slack
+    assert asked == [0.04]  # 20 + 2 × 10 = 40 ms
+    assert elapsed_ms >= 40
     assert predictions.tolist() == [192 % 10] * 10  # 64 × 3 = 192: a fixed, checkable answer
 
 

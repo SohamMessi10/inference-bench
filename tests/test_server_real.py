@@ -105,7 +105,12 @@ def test_requests_beyond_the_thread_limit_wait_and_the_server_says_so():
             replies = list(pool.map(lambda _: predict(base, [[1.0] * 64]), range(6)))
         assert [status for status, _ in replies] == [200] * 6
         waits = sorted(body["timing"]["queue_ms"] for _, body in replies)
-        assert waits[1] < 100 and 150 < waits[3] < 350 and 350 < waits[5] < 600, waits
+        # Measured in calls, not milliseconds: a call can take much longer than 200 ms on a busy machine.
+        calls = [body["timing"]["inference_ms"] for _, body in replies]
+        shortest, longest = min(calls), max(calls)
+        assert waits[1] < shortest / 2, (waits, calls)
+        assert 0.75 * shortest < waits[3] < 1.5 * longest, (waits, calls)
+        assert 1.75 * shortest < waits[5] < 2.5 * longest, (waits, calls)
         with urllib.request.urlopen(f"{base}/v1/model", timeout=5) as response:
             assert json.load(response)["server"]["threads"] == 2
     finally:
@@ -115,9 +120,11 @@ def test_requests_beyond_the_thread_limit_wait_and_the_server_says_so():
 def test_synthetic_server_reports_the_cost_it_was_given():
     base, proc = start("--model", "synthetic", "--fixed-ms", "20", "--per-item-ms", "2")
     try:
+        started = time.perf_counter()
         status, body = predict(base, [[1.0] * 64] * 10)
+        round_trip_ms = (time.perf_counter() - started) * 1000
         assert status == 200
-        assert 40 <= body["timing"]["inference_ms"] < 80  # 20 + 2 × 10 ms
+        assert 40 <= body["timing"]["inference_ms"] <= round_trip_ms  # 20 + 2 × 10 ms at least
         with urllib.request.urlopen(f"{base}/v1/model", timeout=5) as response:
             assert json.load(response)["kind"] == "synthetic"
     finally:

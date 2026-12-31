@@ -69,8 +69,11 @@ def test_a_healthy_run_records_every_phase_and_checks_every_answer():
     s = summary(run)
     assert s["errors"] == {} and s["accuracy"] == 1.0
     assert 0.95 <= s["measured_seconds"] < 1.3
-    # 4 model threads × one 10 ms call each at a time: at most 400 requests/s, less with overhead.
-    assert 150 < s["ok_per_second"] <= 400
+    # 4 model threads × one 10 ms call each at a time: at most 400 requests/s.
+    assert s["ok_per_second"] <= 400
+    # However fast the machine is, 4 workers that always have one request out must show 4 requests in
+    # flight on average: throughput × latency (Little's law).
+    assert s["ok_per_second"] * s["mean_latency_ms"] / 1000 == pytest.approx(4, rel=0.15)
     assert all(r.inference_ms >= 10 and r.latency_ms >= r.inference_ms for r in measured)
     assert run.server["kind"] == "synthetic" and run.machine["cpus"]
 
