@@ -124,3 +124,26 @@ def test_report_warns_when_the_load_generator_was_overloaded():
     assert "overloaded" not in as_text([replace(run_metrics(make_run([200.0] * 30), "r"), client_lag_p99=8.0)])
     assert "overloaded" in as_text([replace(run_metrics(make_run([50.0] * 30), "r"), client_lag_p99=8.0)])
     assert "30.00" in as_text([busy])  # the column
+
+
+def open_run(ok, seconds=2.0, failures=()):
+    run = make_run([10.0] * ok, failures=failures)
+    run.config = LoadConfig(rate=100.0)
+    run.measured_seconds = seconds
+    return run
+
+
+def test_report_says_how_load_was_sent():
+    closed, opened = run_metrics(make_run([10.0] * 30), "closed"), run_metrics(open_run(200), "open")
+    assert "4 workers" in as_text([closed]) and "Open loop" not in as_text([closed])
+    text = as_text([opened])
+    assert "100/s" in text and "Open loop" in text and "Closed loop" not in text
+    assert "mix closed and open loops" in as_text([closed, opened])
+    assert "mix closed and open loops" not in as_text([opened, opened])
+
+
+def test_report_warns_when_the_server_fell_behind_an_open_loop():
+    assert "didn't keep up" not in as_text([run_metrics(open_run(181), "fine")])  # 90.5/s of 100
+    assert "slow: the server didn't keep up: 100 requests/s were due and it answered 50.0/s" in \
+        as_text([run_metrics(open_run(200, seconds=4.0), "slow")])
+    assert "r: 3 requests were due but not sent" in as_text([run_metrics(open_run(200, failures=["not sent"] * 3), "r")])

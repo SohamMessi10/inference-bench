@@ -54,6 +54,27 @@ server only notices they are too late when their turn comes, so fewer useful ans
 **Both together** behave like the bounded queue: the queue does almost all the work, and the
 deadline catches the few requests that still wait too long.
 
+## The same test with an open loop
+
+A closed loop goes easy on a struggling server, because clients that are waiting send nothing. With
+`--rate 150` requests arrive at random moments at one and a half times what the server can do, and nobody backs
+off:
+
+```bash
+ibench experiment overload --rate 150 --seed 1
+```
+
+Three runs with different arrivals (seeds 1 to 3), on the same machine:
+
+| Server | Answered in time, per second | Median latency of those | Failed requests per run | Answers that reached nobody |
+|---|---:|---:|---|---:|
+| no limits | **0** | - | 754–818 timeouts | 869–954 of 888–971 (98%) |
+| at most 4 waiting | 92.1–92.6 | 58–60 ms | 289–353 refused as busy | 0 |
+| 60 ms deadline | 84.8–86.8 | 75–77 ms | 318–384 refused as late | 0–4 |
+| both | 92.2–93.0 | 59–60 ms | 288–348 refused as busy | 0 |
+
+The conclusion holds: without limits the server collapses, and a bounded queue keeps it near capacity.
+
 ## A mistake this experiment caught
 
 The first version of this experiment used 64 clients giving up after 50 ms, against the fast
@@ -75,7 +96,7 @@ was wrong, for a reason that matters to any benchmark:
 - One synthetic model on one machine. The size of every number depends on the model's speed,
   the thread count, the queue size and the client's patience; the shape of the result (collapse
   without limits, near-capacity goodput with a bounded queue) is the general lesson.
-- Closed-loop clients. With an open loop (requests arriving at a fixed rate whatever happens),
-  the collapse without limits would be at least as severe.
+- An earlier version of this page said, without testing it, that the collapse would be at least as severe
+  in an open loop. Measured above: no request was answered in time either way.
 - The server refuses work but doesn't prioritise it; real systems may also drop the oldest
   requests first or serve some clients ahead of others.

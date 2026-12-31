@@ -202,6 +202,36 @@ class FlakyModel(Model):
         return self.model.predict(batch)
 
 
+class PausingModel(Model):
+    """Wraps a model and stops every call for pause_ms once every `every_s` seconds.
+
+    Real servers do this: a garbage collection, a full disk buffer, a neighbour taking the CPU. A
+    call that arrives during a pause waits for its end, however many model threads there are.
+    """
+
+    def __init__(self, model: Model, pause_ms: float, every_s: float):
+        if not 0 < pause_ms <= 60_000:
+            raise ModelError(f"pause_ms must be more than 0 and at most 60000, got {pause_ms}")
+        if not pause_ms / 1000 < every_s <= 3600:
+            raise ModelError(f"pauses must be further apart than they are long, and at most an hour, got {every_s} s")
+        self.model, self.pause_s, self.every_s = model, pause_ms / 1000, every_s
+        self.started = time.perf_counter()
+        info = model.info
+        self.info = ModelInfo(info.name, info.kind, info.input_size,
+                              f"{info.description} (stopping for {pause_ms:g} ms every {every_s:g} s on purpose)",
+                              {**info.details, "injected_pause_ms": pause_ms, "injected_pause_every_s": every_s})
+
+    def wait_s(self, now: float) -> float:
+        """How long a call arriving at `now` waits. The pause is the end of each period."""
+        into_period = (now - self.started) % self.every_s
+        return self.every_s - into_period if into_period >= self.every_s - self.pause_s else 0.0
+
+    def predict(self, batch: np.ndarray) -> np.ndarray:
+        if wait := self.wait_s(time.perf_counter()):
+            time.sleep(wait)
+        return self.model.predict(batch)
+
+
 def load_model(name: str, models_dir: Path, **synthetic) -> Model:
     if name == "synthetic":
         return SyntheticModel(**synthetic)

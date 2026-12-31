@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from inferbench.batcher import BatchSettings
-from inferbench.models import FlakyModel, InjectedFailure, ModelError, SyntheticModel, load_model
+from inferbench.models import FlakyModel, InjectedFailure, ModelError, PausingModel, SyntheticModel, load_model
 from inferbench.server import create_app
 from tests.test_loadgen import Served
 
@@ -156,3 +156,49 @@ def test_settings_are_reported(models_dir):
     app = create_app(load_model("digits-small", models_dir), max_waiting=8, deadline_ms=250)
     info = TestClient(app, base_url="http://localhost").get("/v1/model").json()
     assert (info["server"]["max_waiting"], info["server"]["deadline_ms"]) == (8, 250)
+
+
+# --- pauses ---------------------------------------------------------------------------------
+
+
+def test_a_pausing_model_holds_every_call_until_the_pause_ends():
+    model = PausingModel(SyntheticModel(0, 0), pause_ms=200, every_s=1.0)
+    waits = {at: round(model.wait_s(model.started + at), 6) for at in (0.0, 0.5, 0.799, 0.801, 0.95, 1.001, 7.9)}
+    assert waits == {0.0: 0, 0.5: 0, 0.799: 0, 0.801: 0.199, 0.95: 0.05, 1.001: 0, 7.9: 0.1}
+
+
+def test_a_pause_delays_answers_but_does_not_change_them():
+    plain = SyntheticModel(0, 0)
+    model = PausingModel(plain, pause_ms=150, every_s=0.2)
+    model.started = time.perf_counter() - 0.05  # the pause starts now
+    images = np.ones((2, 64))
+    started = time.perf_counter()
+    assert model.predict(images).tolist() == plain.predict(images).tolist()
+    assert 0.12 < time.perf_counter() - started < 1.0
+    assert "stopping for 150 ms every 0.2 s on purpose" in model.info.description
+    assert model.info.details["injected_pause_ms"] == 150
+
+
+@pytest.mark.parametrize("pause_ms, every_s", [(0, 1), (-5, 1), (60_001, 100), (1_000, 1), (500, 3_601)])
+def test_impossible_pauses_are_refused(pause_ms, every_s):
+    with pytest.raises(ModelError):
+        PausingModel(SyntheticModel(), pause_ms, every_s)
+
+
+# --- looking at a busy server ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("batching", [None, BatchSettings(1, 0)])
+def test_health_and_stats_answer_at_once_while_the_model_is_swamped(batching):
+    # One model thread and six requests of 300 ms. These answers must not wait in that line: whoever
+    # checks a server's health would take a busy one for a dead one and restart it.
+    with Served(create_app(SyntheticModel(300, 0), threads=1, batching=batching)) as served:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            waiting = [pool.submit(post, served.url) for _ in range(6)]
+            while stats(served.url)["in_progress"] < 6:
+                time.sleep(0.01)
+            for path in ("/health", "/v1/model", "/v1/stats"):
+                urllib.request.urlopen(served.url + path, timeout=1).close()
+            assert stats(served.url)["in_progress"] >= 4  # all that was well before the line cleared
+            assert [f.result()[0] for f in waiting] == [200] * 6
+        assert stats(served.url)["in_progress"] == 0

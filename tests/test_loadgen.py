@@ -69,8 +69,11 @@ def test_a_healthy_run_records_every_phase_and_checks_every_answer():
     s = summary(run)
     assert s["errors"] == {} and s["accuracy"] == 1.0
     assert 0.95 <= s["measured_seconds"] < 1.3
-    # 4 model threads × one 10 ms call each at a time: at most 400 requests/s, less with overhead.
-    assert 150 < s["ok_per_second"] <= 400
+    # 4 model threads × one 10 ms call each at a time: at most 400 requests/s.
+    assert s["ok_per_second"] <= 400
+    # However fast the machine is, 4 workers that always have one request out must show 4 requests in
+    # flight on average: throughput × latency (Little's law).
+    assert s["ok_per_second"] * s["mean_latency_ms"] / 1000 == pytest.approx(4, rel=0.15)
     assert all(r.inference_ms >= 10 and r.latency_ms >= r.inference_ms for r in measured)
     assert run.server["kind"] == "synthetic" and run.machine["cpus"]
 
@@ -212,6 +215,22 @@ def test_load_command(capsys, tmp_path, monkeypatch):
     assert len(files) == 1 and f"every request is in {files[0].relative_to(tmp_path)}" in out
 
 
+def test_load_command_with_a_rate(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with Served(synthetic(fixed_ms=2)) as served:
+        assert main(["load", "--url", served.url, "--rate", "50", "--arrivals", "even", "--duration", "0.4",
+                     "--warmup", "0"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "with 50 requests/s (even arrivals)" in out and "20 requests in" in out
+    assert len(list((tmp_path / "results").glob("synthetic-r50-*.jsonl"))) == 1
+
+
+def test_load_command_takes_workers_or_a_rate_not_both():
+    with pytest.raises(SystemExit) as caught:
+        main(["load", "--rate", "50", "--concurrency", "4"])
+    assert caught.value.code == 2
+
+
 def test_load_command_fails_when_every_request_fails(capsys, tmp_path):
     with Served(synthetic(fixed_ms=300)) as served:
         code = main(["load", "--url", served.url, "--duration", "0.3", "--warmup", "0", "--timeout", "0.05",
@@ -273,3 +292,101 @@ def test_answers_read_after_the_limit_are_late_and_the_lag_shows_why():
     assert late and all(r.status == 200 and r.latency_ms > 50 for r in late)
     assert all(r.latency_ms <= 50 for r in run.measured() if r.ok)  # nothing slower than the limit counts as ok
     assert run.loop_lag["max_ms"] >= 60
+
+
+# --- open loop ------------------------------------------------------------------------------
+
+
+def test_open_loop_sends_on_schedule_and_measures_from_when_requests_were_due():
+    with Served(synthetic(fixed_ms=5)) as served:
+        run = load(url=served.url, rate=100, arrivals="even", duration=1.0, warmup=0.5)
+    phases = [r.phase for r in run.records]
+    assert (phases.count("warmup"), phases.count("measure")) == (50, 100)
+    requests = sorted(run.records[1:], key=lambda r: r.due)
+    gaps = [b.due - a.due for a, b in zip(requests, requests[1:])]
+    assert gaps == pytest.approx([0.01] * 149)
+    assert all(r.ok and r.sent >= r.due and r.correct == 1 for r in requests)
+    # The answer can't arrive before it was sent, and the wait before sending is in the latency.
+    assert all(r.latency_ms >= (r.sent - r.due) * 1000 + r.inference_ms for r in requests)
+    assert run.config.method.startswith("open loop: even arrivals at 100/s")
+
+
+def test_a_slow_server_does_not_slow_an_open_loop_down():
+    # One call at a time, 50 ms each: 20 requests/s at most. An open loop still sends 60/s, so the
+    # line grows and each request waits longer than the one before. A closed loop hides that.
+    with Served(synthetic(fixed_ms=50, threads=1)) as served:
+        opened = load(url=served.url, rate=60, arrivals="even", duration=1.0, warmup=0)
+        closed = load(url=served.url, concurrency=1, duration=1.0, warmup=0)
+    by_due = sorted(opened.measured(), key=lambda r: r.due)
+    assert len(by_due) == 60 and all(r.ok for r in by_due)
+    assert by_due[-1].latency_ms > 1_500                      # 60 calls take 3 s; the last was due at 1 s
+    assert max(r.latency_ms for r in closed.measured()) < 200  # the same server, and nothing looks wrong
+    # Time spent working through the line counts, so throughput is what the server can do, not the rate.
+    assert summary(opened)["ok_per_second"] <= 20.5 and summary(opened)["offered_per_second"] == 60
+
+
+def test_a_client_that_falls_behind_counts_its_own_delay():
+    # The client's event loop is blocked for 150 ms while requests keep falling due. They go out
+    # late, and that wait is part of the latency: the user was waiting too.
+    async def main(url):
+        async def hog():
+            await asyncio.sleep(0.3)
+            time.sleep(0.15)
+
+        run, _ = await asyncio.gather(run_load(LoadConfig(url=url, rate=100, arrivals="even", duration=0.8, warmup=0)),
+                                      hog())
+        return run
+
+    with Served(synthetic(fixed_ms=5)) as served:
+        run = asyncio.run(main(served.url))
+    measured = run.measured()
+    held_up = max(measured, key=lambda r: r.sent - r.due)
+    delay_ms = (held_up.sent - held_up.due) * 1000
+    assert delay_ms > 80 and held_up.latency_ms >= delay_ms + held_up.inference_ms
+    ends = max(r.due + r.latency_ms / 1000 for r in measured)
+    assert run.measured_seconds == pytest.approx(ends - min(r.due for r in measured), abs=1e-6)
+
+
+def test_requests_over_the_in_flight_limit_are_recorded_as_not_sent():
+    with Served(synthetic(fixed_ms=400, threads=1)) as served:
+        run = load(url=served.url, rate=50, arrivals="even", duration=0.4, warmup=0, max_in_flight=3)
+    errors = summary(run)["errors"]
+    assert errors == {"not sent": 17}  # 20 were due, 3 sent, and none answered in time to make room
+    assert all(r.status is None for r in run.measured() if not r.ok)
+
+
+def test_an_open_loop_run_can_be_repeated_and_read_back(tmp_path):
+    with Served(synthetic(fixed_ms=1)) as served:
+        runs = [load(url=served.url, rate=80, duration=0.5, warmup=0, seed=3) for _ in range(2)]
+    first, second = ([due - min(dues) for due in sorted(dues)] for dues in ([r.due for r in run.measured()] for run in runs))
+    assert first == pytest.approx(second, abs=1e-6)
+    path = tmp_path / "open.jsonl"
+    write_results(runs[0], path)
+    again = read_results(path)
+    assert again.records == runs[0].records and again.config == runs[0].config
+    assert summary(again) == summary(runs[0])
+    assert '"method": "open loop: poisson arrivals at 80/s' in path.read_text().splitlines()[0]
+
+
+@pytest.mark.parametrize("changes,message", [
+    ({"rate": 0}, "rate"), ({"rate": 5_001}, "rate"), ({"rate": True}, "rate"), ({"rate": float("nan")}, "rate"),
+    ({"rate": 5, "arrivals": "bursty"}, "arrivals"),
+    ({"rate": 5, "max_in_flight": 0}, "max_in_flight"),
+    ({"rate": 5, "backoff_ms": 20}, "no meaning in an open loop"),
+])
+def test_bad_open_loop_settings_are_refused(changes, message):
+    with pytest.raises(LoadError, match=message):
+        LoadConfig(**changes).check()
+
+
+def test_results_from_before_open_loops_can_still_be_read(tmp_path):
+    path = tmp_path / "old.jsonl"
+    path.write_text(
+        '{"type": "run", "started_at": "2026-11-07T00:00:00+00:00", "config": {"url": "http://127.0.0.1:8000", '
+        '"concurrency": 2, "duration": 1.0, "warmup": 0, "images": 1, "timeout": 10.0, "seed": 0, "backoff_ms": 0.0}, '
+        '"method": "closed loop", "server": {}, "machine": {}}\n'
+        '{"type": "request", "phase": "measure", "worker": 1, "sent": 0.5, "latency_ms": 4.0, "status": 200, "error": "", '
+        '"images": 1, "correct": 1, "queue_ms": 1.0, "inference_ms": 2.0, "server_batch": 1}\n'
+        '{"type": "summary", "measured_seconds": 1.0}\n')
+    run = read_results(path)
+    assert run.config.rate is None and run.records[0].start == 0.5

@@ -161,6 +161,15 @@ class OverloadConfig:
     backoff_ms: float = 20.0      # a refused client waits this long before sending again, in every mode
     fixed_ms: float = 20.0
     per_item_ms: float = 0.0
+    rate: float | None = None     # open loop instead: this many requests per second, and nobody backs off
+    seed: int = 0                 # change it between repeats, or every open-loop run gets the same arrivals
+
+    def load(self, url: str) -> LoadConfig:
+        common = {"url": url, "duration": self.duration, "warmup": self.warmup, "timeout": self.client_timeout,
+                  "seed": self.seed}
+        if self.rate is not None:
+            return LoadConfig(rate=self.rate, **common)
+        return LoadConfig(concurrency=self.concurrency, backoff_ms=self.backoff_ms, **common)
 
     def modes(self) -> list[tuple[str, list[str]]]:
         queue = ["--max-waiting", str(self.max_waiting)]
@@ -180,6 +189,19 @@ def _server_stats(url: str) -> dict:
         return json.load(response)
 
 
+def _drained_stats(url: str, limit_s: float = 120.0) -> dict:
+    """The server's counts once it has finished with clients that already gave up.
+
+    An overloaded server can have seconds of such work left, and it all counts as wasted.
+    """
+    give_up_at = time.monotonic() + limit_s
+    while (stats := _server_stats(url))["in_progress"]:
+        if time.monotonic() > give_up_at:
+            raise ValueError(f"the server was still working through old requests after {limit_s:g} s")
+        time.sleep(0.05)
+    return stats
+
+
 def run_overload(config: OverloadConfig, models_dir: Path, out_dir: Path | None = None,
                  progress=print) -> tuple[Path, list[dict]]:
     out_dir = out_dir or Path("results") / f"overload-{config.model}-{datetime.now():%Y%m%d-%H%M%S}"
@@ -189,12 +211,8 @@ def run_overload(config: OverloadConfig, models_dir: Path, out_dir: Path | None 
         progress(f"{label} ...")
         with ServerProcess(*config.server_args(extra), models_dir=models_dir) as server:
             before = _server_stats(server.url)
-            run = asyncio.run(run_load(LoadConfig(url=server.url, concurrency=config.concurrency,
-                                                  duration=config.duration, warmup=config.warmup,
-                                                  timeout=config.client_timeout, backoff_ms=config.backoff_ms)))
-            # Let answers to clients that already gave up finish, so the server's count is complete.
-            time.sleep(0.5)
-            after = _server_stats(server.url)
+            run = asyncio.run(run_load(config.load(server.url)))
+            after = _drained_stats(server.url)
         write_results(run, out_dir / f"mode{index}.jsonl")
         m = run_metrics(run, label)
         computed = after["answered"] - before["answered"]
@@ -231,12 +249,18 @@ def render_overload(config: OverloadConfig, rows: list[dict]) -> str:
     def errors(r):
         return ", ".join(f"{k}: {v}" for k, v in sorted(r["errors"].items())) or "none"
 
+    if config.rate is None:
+        load = f"{config.concurrency} workers, closed loop"
+        refused = f"A refused client waits {config.backoff_ms:g} ms before sending again, in every mode."
+    else:
+        load = f"{config.rate:g} requests/s at random moments, open loop"
+        refused = "Nobody sends again: each request is a different user."
     out = [
         f"# Overload experiment: {config.model}",
         "",
-        f"{config.concurrency} workers, closed loop, clients give up after {config.client_timeout * 1000:g} ms; "
+        f"{load}, clients give up after {config.client_timeout * 1000:g} ms; "
         f"{config.threads} model threads; {config.warmup:g} s warmup and {config.duration:g} s measured per mode. "
-        f"A refused client waits {config.backoff_ms:g} ms before sending again, in every mode. 'late' answers "
+        f"{refused} Seed {config.seed}. 'late' answers "
         "came after the client's limit. Client lag is how late the load generator's own event loop ran (p99); "
         "if it is large, the client, not the server, was the bottleneck.",
         "",
@@ -247,4 +271,96 @@ def render_overload(config: OverloadConfig, rows: list[dict]) -> str:
         out.append(f"| {r['mode']} | {r['ok_per_second']:.1f} | {ms(r['p50'])} | {ms(r['p99'])} | {errors(r)} | "
                    f"{r['server_answered']} | {r['wasted']} | {ms(r.get('client_lag_p99'))} |")
     out += ["", "## What it shows", ""] + [f"- {line}" for line in overload_conclusion(rows)]
+    return "\n".join(out) + "\n"
+
+
+# --- the pauses experiment ------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PausesConfig:
+    """One server that stops now and then, measured by a closed loop and by an open one.
+
+    The run lasts a whole number of pause periods, so both loops meet the same number of pauses
+    whenever they start. The open loop's rate is far below what the server can do, so what it
+    finds is the pauses and not a lack of capacity.
+    """
+
+    concurrency: int = 4          # closed loop
+    rate: float = 100.0           # open loop, requests per second
+    duration: float = 15.0
+    warmup: float = 1.0
+    threads: int = 4
+    fixed_ms: float = 5.0
+    pause_ms: float = 500.0
+    pause_every: float = 5.0
+    seed: int = 0                 # change it between repeats, or every open-loop run gets the same arrivals
+
+    def check(self) -> None:
+        periods = self.duration / self.pause_every if self.pause_every > 0 else 0
+        if periods < 1 or abs(periods - round(periods)) > 1e-9:
+            raise ValueError(f"the duration must be a whole number of pause periods ({self.pause_every:g} s each), "
+                             f"got {self.duration:g} s")
+
+    @property
+    def paused_share(self) -> float:
+        return self.pause_ms / 1000 / self.pause_every
+
+    def server_args(self) -> list[str]:
+        return ["--model", "synthetic", "--threads", str(self.threads), "--fixed-ms", str(self.fixed_ms),
+                "--per-item-ms", "0", "--pause-ms", str(self.pause_ms), "--pause-every", str(self.pause_every)]
+
+
+def run_pauses(config: PausesConfig, models_dir: Path, out_dir: Path | None = None,
+               progress=print) -> tuple[Path, list[dict]]:
+    config.check()
+    out_dir = out_dir or Path("results") / f"pauses-{datetime.now():%Y%m%d-%H%M%S}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    loops = [("closed loop", {"concurrency": config.concurrency}), ("open loop", {"rate": config.rate})]
+    rows = []
+    with ServerProcess(*config.server_args(), models_dir=models_dir) as server:
+        for label, how in loops:
+            progress(f"{label} ...")
+            run = asyncio.run(run_load(LoadConfig(url=server.url, duration=config.duration, warmup=config.warmup,
+                                                  seed=config.seed, **how)))
+            write_results(run, out_dir / f"{label.split()[0]}.jsonl")
+            m = run_metrics(run, label)
+            latencies = [r.latency_ms for r in run.measured() if r.ok]
+            # Slow: a fifth of a pause or more. Ordinary requests take a few milliseconds.
+            slow = sum(ms >= config.pause_ms / 5 for ms in latencies)
+            rows.append({"loop": label, "requests": m.requests, "ok": m.ok, "per_second": m.ok_per_second,
+                         "p50": m.latency[50], "p95": m.latency[95], "p99": m.latency[99],
+                         "max": max(latencies, default=None), "slow": slow, "client_lag_p99": m.client_lag_p99})
+    (out_dir / "report.md").write_text(render_pauses(config, rows), encoding="utf-8")
+    return out_dir, rows
+
+
+def pauses_conclusion(config: PausesConfig, rows: list[dict]) -> list[str]:
+    lines = [f"The server was stopped {config.paused_share:.0%} of the time, so that is the share of users arriving at "
+             f"random moments who met a pause."]
+    for r in rows:
+        share = r["slow"] / r["ok"] if r["ok"] else 0.0
+        p99 = "too few requests for a p99" if r["p99"] is None else f"p99 {r['p99']:.1f} ms"
+        lines.append(f"{r['loop']}: {r['slow']} of {r['ok']} requests ({share:.2%}) were slow; {p99}.")
+    return lines
+
+
+def render_pauses(config: PausesConfig, rows: list[dict]) -> str:
+    def ms(v):
+        return "-" if v is None else f"{v:.1f}"
+
+    out = [
+        "# Pauses experiment: the same server, measured two ways",
+        "",
+        f"A synthetic model ({config.fixed_ms:g} ms a call, {config.threads} threads) that stops completely for "
+        f"{config.pause_ms:g} ms every {config.pause_every:g} s. Closed loop: {config.concurrency} workers. Open loop: "
+        f"{config.rate:g} requests/s at random moments. {config.warmup:g} s warmup and {config.duration:g} s measured each. "
+        f"Seed {config.seed}. Slow means {config.pause_ms / 5:g} ms or more.",
+        "",
+        "| Load | Requests | Answered /s | p50 ms | p95 ms | p99 ms | Slowest ms | Slow requests | Client lag p99 ms |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        out.append(f"| {r['loop']} | {r['requests']} | {r['per_second']:.1f} | {ms(r['p50'])} | {ms(r['p95'])} | "
+                   f"{ms(r['p99'])} | {ms(r['max'])} | {r['slow']} | {ms(r['client_lag_p99'])} |")
+    out += ["", "## What it shows", ""] + [f"- {line}" for line in pauses_conclusion(config, rows)]
     return "\n".join(out) + "\n"
